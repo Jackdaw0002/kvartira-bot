@@ -64,7 +64,8 @@ GEMINI_PROMPT = """Ты помогаешь искать квартиру в до
 
 Ремонт: старый ремонт сам по себе НЕ причина отклонять. Отклони, только если из текста
 ясно, что ремонт совсем убитый И санузел (ванная/туалет) в плохом состоянии.
-Оцени санузел по тексту: "хороший", "обычный", "плохой" или "неизвестно".
+Оцени санузел по тексту и полю details (там характеристики из карточки: тип санузла,
+что есть в ванной и т.п.): "хороший", "обычный", "плохой" или "неизвестно".
 
 Ответь строго JSON-массивом, по одному объекту на объявление:
 [{"id": "...", "ok": true, "reason": "почему отклонено (пусто, если ok)",
@@ -149,11 +150,27 @@ def fetch_kufar():
     r = requests.get(KUFAR_URL, headers=HEADERS, timeout=30)
     r.raise_for_status()
     data = r.json()
-    ads = data.get("ads", [])
-    if DEBUG and ads:
-        print("DEBUG: пример объявления:")
-        print(json.dumps(ads[0], ensure_ascii=False, indent=1)[:4000])
-    return ads
+    return data.get("ads", [])
+
+
+SKIP_DETAILS = {"type", "category", "region", "area", "coordinates", "address",
+                "rooms", "name", "distance_to_center_km"}
+
+
+def ad_details(ad):
+    """Характеристики из карточки Kufar: санузел, что в ванной, этаж, год дома и т.п."""
+    out = []
+    for it in ad.get("ad_parameters") or []:
+        if it.get("p") in SKIP_DETAILS or not it.get("pl"):
+            continue
+        val = it.get("vl")
+        if val in (None, "", []):
+            val = it.get("v")
+        if isinstance(val, list):
+            val = ", ".join(str(x) for x in val)
+        if val not in (None, ""):
+            out.append(f"{it['pl']}: {val}")
+    return "; ".join(out)
 
 
 def parse_ad(ad):
@@ -172,7 +189,10 @@ def parse_ad(ad):
         "rooms": to_int(params.get("rooms")),
         "address": str(account.get("address") or params.get("address") or "").strip(),
         "company": bool(ad.get("company_ad")),
+        "coords": coords,
         "distance": dist,
+        "details": ad_details(ad),
+        "raw_price": ad.get("price_usd"),
     }
 
 
@@ -202,7 +222,8 @@ def ask_gemini(ads):
     for i in range(0, len(ads), 15):
         chunk = ads[i:i + 15]
         items = [{"id": a["id"], "title": a["title"], "price_usd": a["price"],
-                  "rooms": a["rooms"], "address": a["address"], "text": a["text"][:1500]}
+                  "rooms": a["rooms"], "address": a["address"],
+                  "details": a["details"][:800], "text": a["text"][:1500]}
                  for a in chunk]
         body = {
             "contents": [{"parts": [{"text": GEMINI_PROMPT +
@@ -279,6 +300,12 @@ def main():
 
     ads = [a for a in (parse_ad(x) for x in raw_ads) if a["id"]]
     print(f"Получено объявлений: {len(ads)}")
+    if DEBUG:
+        for a in ads[:3]:
+            print(f"DEBUG {a['id']}: цена={a['price']}$ (сырое {a['raw_price']}), "
+                  f"комнат={a['rooms']}, адрес={a['address']!r}, "
+                  f"координаты={a['coords']}, компания={a['company']}")
+            print(f"   характеристики: {a['details'][:300]}")
     new_ads = [a for a in ads if a["id"] not in seen_set]
 
     if first_run:
