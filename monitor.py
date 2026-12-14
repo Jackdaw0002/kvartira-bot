@@ -16,7 +16,7 @@ import requests
 
 # ================== НАСТРОЙКИ ПОИСКА ==================
 # Гомель, долгосрочная аренда, 1-2 комнаты, сначала новые.
-# В запросе фильтр по цене до 160$ — это с запасом больше 400 р.,
+# В запросе фильтр по цене до 180$ — это с запасом больше 500 р.,
 # точный фильтр в рублях делает код ниже (MAX_PRICE_BYN).
 # Если Kufar вернёт ошибку или 0 объявлений, вставьте сюда URL запроса,
 # который видно в DevTools (F12 -> Network) на странице поиска kufar.by,
@@ -24,10 +24,10 @@ import requests
 KUFAR_URL = os.environ.get("KUFAR_URL") or (
     "https://api.kufar.by/search-api/v2/search/rendered-paginated"
     "?cat=1010&cur=USD&gtsy=country-belarus~province-gomelskaja_oblast~locality-gomel"
-    "&lang=ru&prc=r%3A0%2C160&rms=v.or%3A1%2C2&size=30&sort=lst.d&typ=let"
+    "&lang=ru&prc=r%3A0%2C180&rms=v.or%3A1%2C2&size=30&sort=lst.d&typ=let"
 )
 
-MAX_PRICE_BYN = float(os.environ.get("MAX_PRICE_BYN") or 400)  # не дороже, руб/мес
+MAX_PRICE_BYN = float(os.environ.get("MAX_PRICE_BYN") or 500)  # не дороже, руб/мес
 MIN_PRICE_BYN = float(os.environ.get("MIN_PRICE_BYN") or 150)  # дешевле — койко-места
 USD_TO_BYN = float(os.environ.get("USD_TO_BYN") or 2.95)  # если Kufar не даст цену в руб.
 MAX_CENTER_KM = float(os.environ.get("MAX_CENTER_KM") or 5)  # дальше от центра = окраина
