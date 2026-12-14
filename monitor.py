@@ -239,6 +239,36 @@ def hard_filter(ad):
 
 
 # ================== GEMINI ==================
+FALLBACK_MODEL = "gemini-flash-lite-latest"   # если основная модель перегружена
+RETRY_STATUSES = {429, 500, 502, 503, 504}    # временные ошибки Google
+
+
+def gemini_request(body):
+    """Запрос к Gemini с повторами: 2 попытки основной моделью, потом 2 запасной.
+    Возвращает список вердиктов или None, если ничего не вышло."""
+    models = [GEMINI_MODEL] + ([FALLBACK_MODEL] if FALLBACK_MODEL != GEMINI_MODEL else [])
+    for model in models:
+        url = ("https://generativelanguage.googleapis.com/v1beta/models/"
+               f"{model}:generateContent")
+        for attempt in range(2):
+            try:
+                r = requests.post(url, json=body, timeout=45,
+                                  headers={"x-goog-api-key": GEMINI_API_KEY})
+                if r.status_code in RETRY_STATUSES:
+                    print(f"Gemini {model}: ошибка {r.status_code}, попытка {attempt + 1}")
+                    time.sleep(10)
+                    continue
+                r.raise_for_status()
+                text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
+                return json.loads(text)
+            except requests.Timeout:
+                print(f"Gemini {model}: таймаут, попытка {attempt + 1}")
+            except Exception as e:  # noqa: BLE001  ключ, формат ответа и т.п.
+                print(f"Gemini {model}: ошибка {e}")
+                break  # повтор тем же запросом не поможет — пробуем другую модель
+    return None
+
+
 def ask_gemini(ads):
     """Возвращает {id: вердикт}. Если ИИ недоступен — пропускает всё с пометкой."""
     fallback = {a["id"]: {"ok": True, "bathroom": "неизвестно",
@@ -261,19 +291,13 @@ def ask_gemini(ads):
             "generationConfig": {"responseMimeType": "application/json",
                                  "temperature": 0.2},
         }
-        url = ("https://generativelanguage.googleapis.com/v1beta/models/"
-               f"{GEMINI_MODEL}:generateContent")
-        try:
-            r = requests.post(url, json=body, timeout=90,
-                              headers={"x-goog-api-key": GEMINI_API_KEY})
-            r.raise_for_status()
-            text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
-            for v in json.loads(text):
-                verdicts[str(v.get("id"))] = v
-        except Exception as e:  # noqa: BLE001
-            print(f"Gemini ошибка: {e}")
+        result = gemini_request(body)
+        if result is None:
             for a in chunk:
                 verdicts[a["id"]] = fallback[a["id"]]
+        else:
+            for v in result:
+                verdicts[str(v.get("id"))] = v
     for a in ads:  # если ИИ пропустил какое-то объявление
         verdicts.setdefault(a["id"], fallback[a["id"]])
     return verdicts
