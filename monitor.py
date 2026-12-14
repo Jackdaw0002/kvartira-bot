@@ -15,18 +15,22 @@ from pathlib import Path
 import requests
 
 # ================== НАСТРОЙКИ ПОИСКА ==================
-# Гомель, долгосрочная аренда, 1-2 комнаты, до 250$, сначала новые.
+# Гомель, долгосрочная аренда, 1-2 комнаты, сначала новые.
+# В запросе фильтр по цене до 160$ — это с запасом больше 400 р.,
+# точный фильтр в рублях делает код ниже (MAX_PRICE_BYN).
 # Если Kufar вернёт ошибку или 0 объявлений, вставьте сюда URL запроса,
 # который видно в DevTools (F12 -> Network) на странице поиска kufar.by,
 # или задайте его в переменной KUFAR_URL.
 KUFAR_URL = os.environ.get("KUFAR_URL") or (
     "https://api.kufar.by/search-api/v2/search/rendered-paginated"
     "?cat=1010&cur=USD&gtsy=country-belarus~province-gomelskaja_oblast~locality-gomel"
-    "&lang=ru&prc=r%3A0%2C250&rms=v.or%3A1%2C2&size=30&sort=lst.d&typ=let"
+    "&lang=ru&prc=r%3A0%2C160&rms=v.or%3A1%2C2&size=30&sort=lst.d&typ=let"
 )
 
-MAX_PRICE_USD = 250
-MIN_PRICE_USD = 80          # отсекает посуточные (они дешевле за сутки)
+MAX_PRICE_BYN = float(os.environ.get("MAX_PRICE_BYN") or 400)  # не дороже, руб/мес
+MIN_PRICE_BYN = float(os.environ.get("MIN_PRICE_BYN") or 150)  # дешевле — койко-места
+USD_TO_BYN = float(os.environ.get("USD_TO_BYN") or 2.95)  # если Kufar не даст цену в руб.
+MAX_CENTER_KM = float(os.environ.get("MAX_CENTER_KM") or 5)  # дальше от центра = окраина
 ROOMS = {1, 2}
 
 TARGET_NAME = "2 корпуса ГГУ (ул. Кирова)"
@@ -61,6 +65,13 @@ GEMINI_PROMPT = """Ты помогаешь искать квартиру в до
    как раз собственники — такие объявления НЕ отклоняй.
 2. Просят предоплату, задаток или перевод денег ДО просмотра квартиры.
 3. Это посуточная аренда.
+4. Сдаётся комната, часть квартиры или койко-место, а не квартира целиком.
+5. Настоящая цена в тексте выше лимита. Цена в поле price_byn бывает приманкой:
+   например, в поле ~200$, а в тексте «1800 руб. в месяц». Если в тексте указана
+   месячная цена аренды (без учёта коммуналки) больше {MAX} руб. — отклони
+   и напиши в reason, какая цена указана в тексте.
+6. Квартира на окраине Гомеля или в пригороде. Смотри center_km (расстояние
+   до центра, км). Если его нет — суди по адресу (например, Костюковка — окраина).
 
 Ремонт: старый ремонт сам по себе НЕ причина отклонять. Отклони, только если из текста
 ясно, что ремонт совсем убитый И санузел (ванная/туалет) в плохом состоянии.
@@ -72,7 +83,7 @@ GEMINI_PROMPT = """Ты помогаешь искать квартиру в до
   "bathroom": "...", "summary": "1-2 коротких предложения: что за квартира и главные условия"}]
 
 Объявления:
-"""
+""".replace("{MAX}", str(round(MAX_PRICE_BYN)))
 
 
 # ================== ВСПОМОГАТЕЛЬНОЕ ==================
@@ -109,17 +120,22 @@ def param_map(items):
     return out
 
 
-def parse_price(ad):
-    raw = ad.get("price_usd")
+def parse_money(raw):
+    """Kufar отдаёт цены в копейках/центах: 23157 -> 232."""
     try:
         value = float(raw)
     except (TypeError, ValueError):
         return None
-    if value <= 0:
+    return round(value / 100) if value > 0 else None
+
+
+def to_float(value):
+    if isinstance(value, list):
+        value = value[0] if value else None
+    try:
+        return float(str(value).replace(",", "."))
+    except (TypeError, ValueError):
         return None
-    if value > 5000:  # Kufar обычно отдаёт цену в центах
-        value /= 100
-    return round(value)
 
 
 def parse_coords(value):
@@ -180,12 +196,21 @@ def parse_ad(ad):
     dist = None
     if coords and TARGET_LAT and TARGET_LON:
         dist = distance_km(coords[0], coords[1], TARGET_LAT, TARGET_LON)
+    price_usd = parse_money(ad.get("price_usd"))
+    price_byn = parse_money(ad.get("price_byn"))
+    byn_estimated = False
+    if price_byn is None and price_usd is not None:
+        price_byn = round(price_usd * USD_TO_BYN)
+        byn_estimated = True
     return {
         "id": str(ad.get("ad_id") or ad.get("list_id") or ""),
         "link": ad.get("ad_link") or "",
         "title": (ad.get("subject") or "").strip(),
         "text": (ad.get("body") or ad.get("body_short") or "").strip(),
-        "price": parse_price(ad),
+        "price": price_usd,
+        "price_byn": price_byn,
+        "byn_estimated": byn_estimated,
+        "center_km": to_float(params.get("distance_to_center_km")),
         "rooms": to_int(params.get("rooms")),
         "address": str(account.get("address") or params.get("address") or "").strip(),
         "company": bool(ad.get("company_ad")),
@@ -193,6 +218,7 @@ def parse_ad(ad):
         "distance": dist,
         "details": ad_details(ad),
         "raw_price": ad.get("price_usd"),
+        "raw_byn": ad.get("price_byn"),
     }
 
 
@@ -200,10 +226,13 @@ def hard_filter(ad):
     """Возвращает причину отказа или None, если объявление проходит."""
     if ad["company"]:
         return "объявление от компании"
-    if ad["price"] is not None and not (MIN_PRICE_USD <= ad["price"] <= MAX_PRICE_USD):
-        return f"цена {ad['price']}$"
+    byn = ad["price_byn"]
+    if byn is not None and not (MIN_PRICE_BYN <= byn <= MAX_PRICE_BYN):
+        return f"цена {byn} р."
     if ad["rooms"] is not None and ad["rooms"] not in ROOMS:
         return f"комнат: {ad['rooms']}"
+    if MAX_CENTER_KM and ad["center_km"] is not None and ad["center_km"] > MAX_CENTER_KM:
+        return f"окраина: {ad['center_km']:.1f} км от центра"
     if MAX_DISTANCE_KM and ad["distance"] is not None and ad["distance"] > MAX_DISTANCE_KM:
         return f"далеко: {ad['distance']:.1f} км"
     return None
@@ -221,8 +250,9 @@ def ask_gemini(ads):
     verdicts = {}
     for i in range(0, len(ads), 15):
         chunk = ads[i:i + 15]
-        items = [{"id": a["id"], "title": a["title"], "price_usd": a["price"],
-                  "rooms": a["rooms"], "address": a["address"],
+        items = [{"id": a["id"], "title": a["title"], "price_byn": a["price_byn"],
+                  "price_usd": a["price"], "rooms": a["rooms"],
+                  "address": a["address"], "center_km": a["center_km"],
                   "details": a["details"][:800], "text": a["text"][:1500]}
                  for a in chunk]
         body = {
@@ -269,12 +299,20 @@ def tg_send(text):
 def format_ad(ad, verdict):
     e = html.escape
     lines = [f"🏠 <b>{e((ad['title'] or 'Квартира')[:200])}</b>"]
-    price = f"{ad['price']}$" if ad["price"] else "цена не указана"
+    if ad["price_byn"]:
+        approx = "≈" if ad["byn_estimated"] else ""
+        price = f"{approx}{ad['price_byn']} р."
+        if ad["price"]:
+            price += f" ({ad['price']}$)"
+    else:
+        price = "цена не указана"
     rooms = f" · {ad['rooms']}-комн." if ad["rooms"] else ""
     lines.append(f"💵 {price}{rooms}")
     if ad["address"]:
         dist = (f" · {ad['distance']:.1f} км до {TARGET_NAME}"
                 if ad["distance"] is not None else "")
+        if ad["center_km"] is not None:
+            dist += f" · {ad['center_km']:.1f} км до центра"
         lines.append(f"📍 {e(ad['address'])}{dist}")
     lines.append(f"🛁 Санузел: {e(str(verdict.get('bathroom') or 'неизвестно'))}")
     if verdict.get("summary"):
@@ -302,7 +340,8 @@ def main():
     print(f"Получено объявлений: {len(ads)}")
     if DEBUG:
         for a in ads[:3]:
-            print(f"DEBUG {a['id']}: цена={a['price']}$ (сырое {a['raw_price']}), "
+            print(f"DEBUG {a['id']}: цена={a['price_byn']} р. (сырое {a['raw_byn']}), "
+                  f"{a['price']}$ (сырое {a['raw_price']}), до центра={a['center_km']} км, "
                   f"комнат={a['rooms']}, адрес={a['address']!r}, "
                   f"координаты={a['coords']}, компания={a['company']}")
             print(f"   характеристики: {a['details'][:300]}")
