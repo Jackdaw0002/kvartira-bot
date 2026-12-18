@@ -1,6 +1,7 @@
 """
-Мониторинг аренды квартир на Kufar -> жёсткие фильтры -> Gemini -> Telegram.
-Запускается по расписанию в GitHub Actions (см. .github/workflows/monitor.yml).
+Мониторинг аренды квартир в Гомеле:
+Kufar + Onliner + Realt + Domovita -> фильтры -> расстояние до ГГУ -> Gemini -> Telegram.
+Запускается через GitHub Actions (кнопку запуска нажимает cron-job.org).
 """
 import html
 import json
@@ -14,29 +15,47 @@ from pathlib import Path
 
 import requests
 
+
+def env_float(name, default):
+    try:
+        return float(os.environ.get(name) or default)
+    except ValueError:
+        return float(default)
+
+
 # ================== НАСТРОЙКИ ПОИСКА ==================
-# Гомель, долгосрочная аренда, 1-2 комнаты, сначала новые.
-# В запросе фильтр по цене до 180$ — это с запасом больше 500 р.,
-# точный фильтр в рублях делает код ниже (MAX_PRICE_BYN).
-# Если Kufar вернёт ошибку или 0 объявлений, вставьте сюда URL запроса,
-# который видно в DevTools (F12 -> Network) на странице поиска kufar.by,
-# или задайте его в переменной KUFAR_URL.
+# Какие сайты проверять (можно выключить лишний переменной SOURCES).
+SOURCES = set((os.environ.get("SOURCES") or "kufar,onliner,realt,domovita")
+              .replace(" ", "").lower().split(","))
+
+# Kufar: Гомель, долгосрочная аренда, 1-2 комнаты, до 180$ (с запасом больше 500 р.).
 KUFAR_URL = os.environ.get("KUFAR_URL") or (
     "https://api.kufar.by/search-api/v2/search/rendered-paginated"
     "?cat=1010&cur=USD&gtsy=country-belarus~province-gomelskaja_oblast~locality-gomel"
     "&lang=ru&prc=r%3A0%2C180&rms=v.or%3A1%2C2&size=30&sort=lst.d&typ=let"
 )
+ONLINER_API = "https://r.onliner.by/sdapi/ak.api/search/apartments"
+# Для Realt и Domovita лучше вставить свою ссылку из браузера (с фильтрами и
+# сортировкой «сначала новые») в переменные REALT_URL / DOMOVITA_URL.
+REALT_URL = os.environ.get("REALT_URL") or "https://realt.by/gomel-region/rent/flat-for-long/"
+DOMOVITA_URL = os.environ.get("DOMOVITA_URL") or "https://domovita.by/gomel/flats/rent"
 
-MAX_PRICE_BYN = float(os.environ.get("MAX_PRICE_BYN") or 500)  # не дороже, руб/мес
-MIN_PRICE_BYN = float(os.environ.get("MIN_PRICE_BYN") or 150)  # дешевле — койко-места
-USD_TO_BYN = float(os.environ.get("USD_TO_BYN") or 2.95)  # если Kufar не даст цену в руб.
-MAX_CENTER_KM = float(os.environ.get("MAX_CENTER_KM") or 5)  # дальше от центра = окраина
+MAX_PRICE_BYN = env_float("MAX_PRICE_BYN", 500)   # не дороже, руб/мес
+MIN_PRICE_BYN = env_float("MIN_PRICE_BYN", 150)   # дешевле — обычно койко-места
+USD_TO_BYN = env_float("USD_TO_BYN", 3.0)         # если сайт не дал цену в рублях
 ROOMS = {1, 2}
 
-TARGET_NAME = "2 корпуса ГГУ (ул. Кирова)"
-TARGET_LAT = float(os.environ.get("TARGET_LAT") or 0)   # координаты корпуса
-TARGET_LON = float(os.environ.get("TARGET_LON") or 0)
-MAX_DISTANCE_KM = float(os.environ.get("MAX_DISTANCE_KM") or 0)  # 0 = не фильтровать
+# Расстояние считается по прямой от точки напротив 2 корпуса ГГУ.
+TARGET_NAME = "ГГУ"
+TARGET_ADDRESS = os.environ.get("TARGET_ADDRESS") or "улица Кирова 94, Гомель"
+TARGET_LAT = env_float("TARGET_LAT", 0)           # можно задать точку вручную
+TARGET_LON = env_float("TARGET_LON", 0)
+NEAR_KM = env_float("NEAR_KM", 1)                 # до 1 км — 🟢
+MAX_DIST_KM = env_float("MAX_DIST_KM", 3)         # до 3 км — 🟡, дальше — отсев
+MAX_CENTER_KM = env_float("MAX_CENTER_KM", 7)     # быстрый отсев окраин по данным Kufar
+
+MAX_SEND = 15        # больше за раз не присылать, остальное придёт в следующий запуск
+MAX_GEOCODE = 40     # сколько адресов искать на карте за один запуск
 
 # ================== СЕКРЕТЫ ==================
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
@@ -46,14 +65,17 @@ GEMINI_MODEL = os.environ.get("GEMINI_MODEL") or "gemini-flash-latest"
 DEBUG = bool(os.environ.get("DEBUG"))
 
 SEEN_FILE = Path(__file__).with_name("seen.json")
-SEEN_LIMIT = 3000
+SEEN_LIMIT = 5000
 MINSK_TZ = timezone(timedelta(hours=3))
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                   "(KHTML, like Gecko) Chrome/131.0 Safari/537.36",
-    "Accept": "application/json",
+    "Accept": "application/json, text/html;q=0.9, */*;q=0.8",
+    "Accept-Language": "ru-RU,ru;q=0.9",
 }
+GEO_HEADERS = {"User-Agent": "kvartira-bot/1.0 (github.com/Jackdaw0002/kvartira-bot)",
+               "Accept-Language": "ru"}
 
 GEMINI_PROMPT = """Ты помогаешь искать квартиру в долгосрочную аренду в Гомеле.
 Для каждого объявления из списка реши, подходит ли оно.
@@ -70,8 +92,10 @@ GEMINI_PROMPT = """Ты помогаешь искать квартиру в до
    например, в поле ~200$, а в тексте «1800 руб. в месяц». Если в тексте указана
    месячная цена аренды (без учёта коммуналки) больше {MAX} руб. — отклони
    и напиши в reason, какая цена указана в тексте.
-6. Квартира на окраине Гомеля или в пригороде. Смотри center_km (расстояние
-   до центра, км). Если его нет — суди по адресу (например, Костюковка — окраина).
+6. Квартира не в самом Гомеле, а в пригороде или деревне.
+
+У некоторых сайтов текста объявления нет или он обрывочный. Если информации мало —
+НЕ отклоняй из-за этого, отклоняй только по явным признакам.
 
 Ремонт: старый ремонт сам по себе НЕ причина отклонять. Отклони, только если из текста
 ясно, что ремонт совсем убитый И санузел (ванная/туалет) в плохом состоянии.
@@ -87,18 +111,22 @@ GEMINI_PROMPT = """Ты помогаешь искать квартиру в до
 
 
 # ================== ВСПОМОГАТЕЛЬНОЕ ==================
-def load_seen():
+def load_state():
+    """Возвращает (список просмотренных ID или None при первом запуске, кэш адресов)."""
     if not SEEN_FILE.exists():
-        return None  # первый запуск
+        return None, {}
     try:
-        return json.loads(SEEN_FILE.read_text(encoding="utf-8")).get("ids", [])
+        data = json.loads(SEEN_FILE.read_text(encoding="utf-8"))
+        return data.get("ids", []), data.get("geo", {})
     except (ValueError, OSError):
-        return []
+        return [], {}
 
 
-def save_seen(ids):
+def save_state(ids, geo):
     ids = ids[-SEEN_LIMIT:]
-    SEEN_FILE.write_text(json.dumps({"ids": ids}, ensure_ascii=False, indent=0),
+    if len(geo) > 3000:  # кэш адресов не должен расти бесконечно
+        geo = dict(list(geo.items())[-3000:])
+    SEEN_FILE.write_text(json.dumps({"ids": ids, "geo": geo}, ensure_ascii=False, indent=0),
                          encoding="utf-8")
 
 
@@ -107,6 +135,17 @@ def to_int(value):
         value = value[0] if value else None
     m = re.search(r"\d+", str(value)) if value is not None else None
     return int(m.group()) if m else None
+
+
+def to_float(value):
+    if isinstance(value, list):
+        value = value[0] if value else None
+    if value is None:
+        return None
+    try:
+        return float(str(value).replace(",", ".").replace("\u00a0", "").replace(" ", ""))
+    except (TypeError, ValueError):
+        return None
 
 
 def param_map(items):
@@ -122,29 +161,19 @@ def param_map(items):
 
 def parse_money(raw):
     """Kufar отдаёт цены в копейках/центах: 23157 -> 232."""
-    try:
-        value = float(raw)
-    except (TypeError, ValueError):
-        return None
-    return round(value / 100) if value > 0 else None
-
-
-def to_float(value):
-    if isinstance(value, list):
-        value = value[0] if value else None
-    try:
-        return float(str(value).replace(",", "."))
-    except (TypeError, ValueError):
-        return None
+    value = to_float(raw)
+    return round(value / 100) if value and value > 0 else None
 
 
 def parse_coords(value):
     """Возвращает (lat, lon) или None. Для Беларуси широта 51-57, долгота 23-33."""
+    if isinstance(value, dict):
+        value = [value.get("lat") or value.get("latitude"),
+                 value.get("lon") or value.get("lng") or value.get("longitude")]
     if not isinstance(value, (list, tuple)) or len(value) != 2:
         return None
-    try:
-        a, b = float(value[0]), float(value[1])
-    except (TypeError, ValueError):
+    a, b = to_float(value[0]), to_float(value[1])
+    if a is None or b is None:
         return None
     if 50 < a < 57:
         return a, b
@@ -153,22 +182,62 @@ def parse_coords(value):
     return None
 
 
-def distance_km(lat1, lon1, lat2, lon2):
+def distance_km(p1, p2):
+    lat1, lon1 = p1
+    lat2, lon2 = p2
     r = 6371.0
-    p1, p2 = math.radians(lat1), math.radians(lat2)
-    dp, dl = p2 - p1, math.radians(lon2 - lon1)
-    h = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    a1, a2 = math.radians(lat1), math.radians(lat2)
+    dp, dl = a2 - a1, math.radians(lon2 - lon1)
+    h = math.sin(dp / 2) ** 2 + math.cos(a1) * math.cos(a2) * math.sin(dl / 2) ** 2
     return 2 * r * math.asin(math.sqrt(h))
 
 
-# ================== KUFAR ==================
-def fetch_kufar():
-    r = requests.get(KUFAR_URL, headers=HEADERS, timeout=30)
+def strip_tags(text):
+    text = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", text, flags=re.S | re.I)
+    text = re.sub(r"<[^>]+>", " ", text)
+    return re.sub(r"\s+", " ", html.unescape(text)).strip()
+
+
+def http_get(url, **kw):
+    r = requests.get(url, headers=HEADERS, timeout=30, **kw)
     r.raise_for_status()
-    data = r.json()
-    return data.get("ads", [])
+    return r
 
 
+def make_ad(**kw):
+    ad = {"id": "", "source": "", "link": "", "title": "", "text": "", "price_byn": None,
+          "price_usd": None, "byn_estimated": False, "rooms": None, "address": "",
+          "company": False, "center_km": None, "coords": None, "details": ""}
+    ad.update(kw)
+    if ad["price_byn"] is None and ad["price_usd"]:
+        ad["price_byn"] = round(ad["price_usd"] * USD_TO_BYN)
+        ad["byn_estimated"] = True
+    return ad
+
+
+def walk(obj):
+    """Обходит весь JSON и отдаёт все словари внутри."""
+    stack = [obj]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, dict):
+            yield cur
+            stack.extend(cur.values())
+        elif isinstance(cur, list):
+            stack.extend(cur)
+
+
+def next_data(page):
+    m = re.search(r'<script[^>]*id="__NEXT_DATA__"[^>]*>(.*?)</script>', page, re.S)
+    if not m:
+        return None
+    try:
+        return json.loads(m.group(1))
+    except ValueError:
+        return None
+
+
+# ================== KUFAR ==================
 SKIP_DETAILS = {"type", "category", "region", "area", "coordinates", "address",
                 "rooms", "name", "distance_to_center_km"}
 
@@ -189,43 +258,299 @@ def ad_details(ad):
     return "; ".join(out)
 
 
-def parse_ad(ad):
+def parse_kufar(ad):
     params = param_map(ad.get("ad_parameters"))
     account = param_map(ad.get("account_parameters"))
-    coords = parse_coords(params.get("coordinates") or account.get("coordinates"))
-    dist = None
-    if coords and TARGET_LAT and TARGET_LON:
-        dist = distance_km(coords[0], coords[1], TARGET_LAT, TARGET_LON)
-    price_usd = parse_money(ad.get("price_usd"))
-    price_byn = parse_money(ad.get("price_byn"))
-    byn_estimated = False
-    if price_byn is None and price_usd is not None:
-        price_byn = round(price_usd * USD_TO_BYN)
-        byn_estimated = True
-    return {
-        "id": str(ad.get("ad_id") or ad.get("list_id") or ""),
-        "link": ad.get("ad_link") or "",
-        "title": (ad.get("subject") or "").strip(),
-        "text": (ad.get("body") or ad.get("body_short") or "").strip(),
-        "price": price_usd,
-        "price_byn": price_byn,
-        "byn_estimated": byn_estimated,
-        "center_km": to_float(params.get("distance_to_center_km")),
-        "rooms": to_int(params.get("rooms")),
-        "address": str(account.get("address") or params.get("address") or "").strip(),
-        "company": bool(ad.get("company_ad")),
-        "coords": coords,
-        "distance": dist,
-        "details": ad_details(ad),
-        "raw_price": ad.get("price_usd"),
-        "raw_byn": ad.get("price_byn"),
-    }
+    return make_ad(
+        id=str(ad.get("ad_id") or ad.get("list_id") or ""),  # без префикса: как в старом seen.json
+        source="Kufar",
+        link=ad.get("ad_link") or "",
+        title=(ad.get("subject") or "").strip(),
+        text=(ad.get("body") or ad.get("body_short") or "").strip(),
+        price_usd=parse_money(ad.get("price_usd")),
+        price_byn=parse_money(ad.get("price_byn")),
+        rooms=to_int(params.get("rooms")),
+        address=str(account.get("address") or params.get("address") or "").strip(),
+        company=bool(ad.get("company_ad")),
+        center_km=to_float(params.get("distance_to_center_km")),
+        coords=parse_coords(params.get("coordinates") or account.get("coordinates")),
+        details=ad_details(ad),
+    )
 
 
+def fetch_kufar(target):
+    data = http_get(KUFAR_URL).json()
+    return [parse_kufar(x) for x in data.get("ads", [])]
+
+
+# ================== ONLINER ==================
+def parse_onliner(a):
+    loc = a.get("location") or {}
+    price = a.get("price") or {}
+    conv = price.get("converted") or {}
+    byn = to_float((conv.get("BYN") or {}).get("amount"))
+    usd = to_float((conv.get("USD") or {}).get("amount"))
+    cur = str(price.get("currency") or "").upper()
+    if byn is None and cur == "BYN":
+        byn = to_float(price.get("amount"))
+    if usd is None and cur == "USD":
+        usd = to_float(price.get("amount"))
+    rent_type = str(a.get("rent_type") or "")
+    rooms = to_int(rent_type) if rent_type[:1].isdigit() else 0  # "room" = комната
+    lat, lon = to_float(loc.get("latitude")), to_float(loc.get("longitude"))
+    owner = (a.get("contact") or {}).get("owner")
+    aid = a.get("id")
+    return make_ad(
+        id=f"onliner:{aid}", source="Onliner",
+        link=a.get("url") or f"https://r.onliner.by/ak/apartments/{aid}",
+        title=f"{rooms}-комн. квартира" if rooms else "Комната",
+        price_byn=round(byn) if byn else None, price_usd=round(usd) if usd else None,
+        rooms=rooms, address=str(loc.get("user_address") or loc.get("address") or ""),
+        company=owner is False,
+        coords=(lat, lon) if lat and lon else None,
+    )
+
+
+def fetch_onliner(target):
+    if target:  # ищем сразу в квадрате вокруг ГГУ
+        lat, lon = target
+        dlat = (MAX_DIST_KM + 0.5) / 111
+        dlon = (MAX_DIST_KM + 0.5) / (111 * math.cos(math.radians(lat)))
+        box = (lat - dlat, lon - dlon, lat + dlat, lon + dlon)
+    else:       # весь Гомель
+        box = (52.36, 30.85, 52.52, 31.10)
+    ads = []
+    for page in range(1, 4):
+        params = [("rent_type[]", "1_room"), ("rent_type[]", "2_rooms"),
+                  ("only_owner", "true"), ("order", "created_at:desc"), ("page", page),
+                  ("bounds[lb][lat]", round(box[0], 5)), ("bounds[lb][long]", round(box[1], 5)),
+                  ("bounds[rt][lat]", round(box[2], 5)), ("bounds[rt][long]", round(box[3], 5))]
+        data = http_get(ONLINER_API, params=params).json()
+        items = data.get("apartments") or []
+        ads += [parse_onliner(x) for x in items if x.get("id")]
+        last = to_int((data.get("page") or {}).get("last")) or 1
+        if page >= last or not items:
+            break
+        time.sleep(1)
+    return ads
+
+
+# ================== REALT ==================
+def parse_realt(o):
+    code = o.get("code") or o.get("uuid")
+    rates = o.get("priceRates") or {}
+    byn, usd = to_float(rates.get("933")), to_float(rates.get("840"))
+    if byn is None and usd is None:
+        price, cur = to_float(o.get("price")), str(o.get("priceCurrency") or "").upper()
+        if cur in ("933", "BYN"):
+            byn = price
+        elif cur in ("840", "USD"):
+            usd = price
+    address = o.get("address") or ", ".join(
+        str(x) for x in (o.get("streetName"), o.get("houseNumber")) if x)
+    town = str(o.get("townName") or "")
+    if town and "Гомел" not in town:
+        return None
+    if town and "Гомел" not in address:
+        address = f"{address}, {town}"
+    link = str(o.get("url") or o.get("link") or "")
+    if link.startswith("/"):
+        link = "https://realt.by" + link
+    if not link:
+        link = f"https://realt.by/rent-flat-for-long/object/{code}/"
+    text = strip_tags(str(o.get("description") or o.get("headline") or ""))
+    return make_ad(
+        id=f"realt:{code}", source="Realt", link=link,
+        title=strip_tags(str(o.get("title") or o.get("headline") or "Квартира"))[:150],
+        text=text, price_byn=round(byn) if byn else None, price_usd=round(usd) if usd else None,
+        rooms=to_int(o.get("rooms")), address=str(address),
+        company=bool(o.get("agencyName") or o.get("agencyUuid") or o.get("agency")),
+        coords=parse_coords(o.get("location")),
+    )
+
+
+def fetch_realt(target):
+    page = http_get(REALT_URL).text
+    data = next_data(page)
+    if not data:
+        print(f"Realt: на странице нет данных __NEXT_DATA__ (длина {len(page)})")
+        return []
+    found = {}
+    for d in walk(data):
+        if d.get("code") and any(k in d for k in ("priceRates", "price", "priceCurrency")):
+            found.setdefault(str(d["code"]), d)
+    ads = [parse_realt(o) for o in found.values()]
+    return [a for a in ads if a]
+
+
+# ================== DOMOVITA ==================
+DOMO_LINK = re.compile(
+    r'href="((?:https?://(?:www\.)?domovita\.by)?/gomel/flats/rent/[^"#?]*?(\d{4,})[^"#?]*)"')
+PRICE_BYN_RE = re.compile(r"(\d[\d \u00a0]{1,6}(?:[.,]\d+)?)\s*(?:р\.|руб|BYN|бел)", re.I)
+PRICE_USD_RE = re.compile(r"(\d[\d \u00a0]{1,5})\s*(?:\$|USD|у\.е)", re.I)
+ROOMS_RE = re.compile(r"(\d)\s*-?\s*(?:комн|к\.?\s*кв)", re.I)
+ADDR_RE = re.compile(
+    r"((?:ул\.?|улица|пр-т|пр\.|проспект|пер\.|переулок|б-р|бульвар|пр-д|проезд)\s*"
+    r"[А-ЯЁа-яё0-9 .\-]{2,40}?,?\s*\d+[А-Яа-я]?(?:/\d+)?|"
+    r"[А-ЯЁ][А-ЯЁа-яё0-9 .\-]{2,40}?\s(?:ул|улица|пр|проспект|пер|переулок|б-р|бульвар)\.?,?\s*\d+[А-Яа-я]?)")
+
+
+def parse_domovita_card(link, did, text):
+    byn = PRICE_BYN_RE.search(text)
+    usd = PRICE_USD_RE.search(text)
+    rooms = ROOMS_RE.search(text)
+    addr = ADDR_RE.search(text)
+    if link.startswith("/"):
+        link = "https://domovita.by" + link
+    return make_ad(
+        id=f"domovita:{did}", source="Domovita", link=link,
+        title=(f"{rooms.group(1)}-комн. квартира" if rooms else "Квартира"),
+        text=text[:1200],
+        price_byn=round(to_float(byn.group(1))) if byn and to_float(byn.group(1)) else None,
+        price_usd=round(to_float(usd.group(1))) if usd and to_float(usd.group(1)) else None,
+        rooms=int(rooms.group(1)) if rooms else None,
+        address=(addr.group(1).strip() + ", Гомель") if addr else "",
+    )
+
+
+def fetch_domovita(target):
+    page = http_get(DOMOVITA_URL).text
+    firsts = []  # первая ссылка на каждое объявление и её позиция
+    seen_ids = set()
+    for m in DOMO_LINK.finditer(page):
+        if m.group(2) not in seen_ids:
+            seen_ids.add(m.group(2))
+            firsts.append((m.start(), m.group(1), m.group(2)))
+    if not firsts:
+        print(f"Domovita: не нашёл ссылок на объявления (длина страницы {len(page)})")
+        return []
+    ads = []
+    for i, (pos, link, did) in enumerate(firsts):
+        end = firsts[i + 1][0] if i + 1 < len(firsts) else pos + 6000
+        ads.append(parse_domovita_card(link, did, strip_tags(page[pos:end])))
+    return ads
+
+
+FETCHERS = {"kufar": fetch_kufar, "onliner": fetch_onliner,
+            "realt": fetch_realt, "domovita": fetch_domovita}
+
+
+# ================== КАРТА (OpenStreetMap) ==================
+ABBR = [(r"\bпр-т\b\.?", "проспект"), (r"\bпр-д\b\.?", "проезд"), (r"\bпр\b\.?", "проспект"),
+        (r"\bул\b\.?", "улица"), (r"\bпер\b\.?", "переулок"), (r"\bб-р\b\.?", "бульвар"),
+        (r"\bпл\b\.?", "площадь"), (r"\bмкр\b\.?", "микрорайон"), (r"\bш\b\.?", "шоссе"),
+        (r"\bтуп\b\.?", "тупик")]
+DROP_PARTS = ("област", "район", "беларус", "belarus")
+
+
+def normalize_address(addr):
+    parts = [p.strip() for p in re.split(r",", addr or "") if p.strip()]
+    parts = [p for p in parts if not any(w in p.lower() for w in DROP_PARTS)]
+    parts = [re.sub(r"^г\.?\s*", "", p) for p in parts]
+    merged = []
+    for p in parts:  # «Речицкий пр, 58» -> «Речицкий проспект 58»
+        if merged and re.fullmatch(r"\d+[А-Яа-яA-Za-z]?(?:/\d+)?(?:\s*к\.?\s*\d+)?", p):
+            merged[-1] += " " + p
+        else:
+            merged.append(p)
+    text = ", ".join(merged)
+    for pat, full in ABBR:
+        text = re.sub(pat, full, text, flags=re.I)
+    if "гомел" not in text.lower():
+        text += ", Гомель"
+    return text
+
+
+class Geocoder:
+    def __init__(self, cache):
+        self.cache = cache
+        self.budget = MAX_GEOCODE
+        self.last = 0.0
+
+    def locate(self, address):
+        """(lat, lon, точный_до_дома) или None. Без бюджета — 'later'."""
+        key = normalize_address(address)
+        if key in self.cache:
+            v = self.cache[key]
+            return tuple(v) if v else None
+        if self.budget <= 0:
+            return "later"
+        self.budget -= 1
+        wait = 1.1 - (time.time() - self.last)  # правило OpenStreetMap: не чаще 1 раза в секунду
+        if wait > 0:
+            time.sleep(wait)
+        self.last = time.time()
+        try:
+            r = requests.get("https://nominatim.openstreetmap.org/search", timeout=20,
+                             headers=GEO_HEADERS,
+                             params={"q": key, "format": "json", "limit": 1,
+                                     "addressdetails": 1, "countrycodes": "by",
+                                     "viewbox": "30.80,52.55,31.15,52.33", "bounded": 1})
+            r.raise_for_status()
+            res = r.json()
+        except Exception as e:  # noqa: BLE001
+            print(f"Карта: ошибка для «{key}»: {e}")
+            return "later"
+        if not res:
+            self.cache[key] = None
+            return None
+        hit = res[0]
+        precise = bool((hit.get("address") or {}).get("house_number"))
+        value = [float(hit["lat"]), float(hit["lon"]), precise]
+        self.cache[key] = value
+        return tuple(value)
+
+
+def find_target(geo):
+    if TARGET_LAT and TARGET_LON:
+        return (TARGET_LAT, TARGET_LON)
+    found = geo.locate(TARGET_ADDRESS)
+    if found and found != "later":
+        return (found[0], found[1])
+    print(f"⚠️ Не удалось найти на карте «{TARGET_ADDRESS}». Задайте TARGET_LAT/TARGET_LON.")
+    return None
+
+
+def place(ad, target, geo):
+    """Расставляет ad['dist'], ad['dist_mark'] и возвращает причину отказа,
+    'later' (отложить до следующего запуска) или None (подходит)."""
+    ad["dist"], ad["dist_note"] = None, ""
+    if not target:
+        ad["dist_mark"] = "❓"
+        ad["dist_note"] = "расстояние до ГГУ не посчитано"
+        return None
+    precise = True
+    coords = ad["coords"]
+    if not coords:
+        found = geo.locate(ad["address"]) if ad["address"] else None
+        if found == "later":
+            return "later"
+        if found:
+            coords, precise = (found[0], found[1]), found[2]
+    if not coords:
+        ad["dist_mark"] = "❓"
+        ad["dist_note"] = "адрес не нашёлся на карте"
+        return None
+    d = distance_km(coords, target)
+    ad["dist"] = d
+    if precise:
+        if d > MAX_DIST_KM:
+            return f"далеко: {d:.1f} км до ГГУ"
+        ad["dist_mark"] = "🟢" if d <= NEAR_KM else "🟡"
+        return None
+    # нашлась только улица без дома — расстояние примерное
+    if d > MAX_DIST_KM + 2:
+        return f"далеко: ~{d:.1f} км до ГГУ (по улице)"
+    ad["dist_mark"] = "❓"
+    ad["dist_note"] = "примерно, дом не нашёлся на карте"
+    return None
+
+
+# ================== ФИЛЬТРЫ ==================
 def hard_filter(ad):
     """Возвращает причину отказа или None, если объявление проходит."""
     if ad["company"]:
-        return "объявление от компании"
+        return "объявление от компании/агентства"
     byn = ad["price_byn"]
     if byn is not None and not (MIN_PRICE_BYN <= byn <= MAX_PRICE_BYN):
         return f"цена {byn} р."
@@ -233,8 +558,6 @@ def hard_filter(ad):
         return f"комнат: {ad['rooms']}"
     if MAX_CENTER_KM and ad["center_km"] is not None and ad["center_km"] > MAX_CENTER_KM:
         return f"окраина: {ad['center_km']:.1f} км от центра"
-    if MAX_DISTANCE_KM and ad["distance"] is not None and ad["distance"] > MAX_DISTANCE_KM:
-        return f"далеко: {ad['distance']:.1f} км"
     return None
 
 
@@ -280,9 +603,9 @@ def ask_gemini(ads):
     verdicts = {}
     for i in range(0, len(ads), 15):
         chunk = ads[i:i + 15]
-        items = [{"id": a["id"], "title": a["title"], "price_byn": a["price_byn"],
-                  "price_usd": a["price"], "rooms": a["rooms"],
-                  "address": a["address"], "center_km": a["center_km"],
+        items = [{"id": a["id"], "site": a["source"], "title": a["title"],
+                  "price_byn": a["price_byn"], "price_usd": a["price_usd"],
+                  "rooms": a["rooms"], "address": a["address"],
                   "details": a["details"][:800], "text": a["text"][:1500]}
                  for a in chunk]
         body = {
@@ -297,7 +620,8 @@ def ask_gemini(ads):
                 verdicts[a["id"]] = fallback[a["id"]]
         else:
             for v in result:
-                verdicts[str(v.get("id"))] = v
+                if isinstance(v, dict):
+                    verdicts[str(v.get("id"))] = v
     for a in ads:  # если ИИ пропустил какое-то объявление
         verdicts.setdefault(a["id"], fallback[a["id"]])
     return verdicts
@@ -322,25 +646,27 @@ def tg_send(text):
 
 def format_ad(ad, verdict):
     e = html.escape
-    lines = [f"🏠 <b>{e((ad['title'] or 'Квартира')[:200])}</b>"]
+    lines = [f"{ad.get('dist_mark', '🏠')} <b>{e((ad['title'] or 'Квартира')[:200])}</b>"]
     if ad["price_byn"]:
         approx = "≈" if ad["byn_estimated"] else ""
         price = f"{approx}{ad['price_byn']} р."
-        if ad["price"]:
-            price += f" ({ad['price']}$)"
+        if ad["price_usd"]:
+            price += f" ({ad['price_usd']}$)"
     else:
         price = "цена не указана"
     rooms = f" · {ad['rooms']}-комн." if ad["rooms"] else ""
     lines.append(f"💵 {price}{rooms}")
-    if ad["address"]:
-        dist = (f" · {ad['distance']:.1f} км до {TARGET_NAME}"
-                if ad["distance"] is not None else "")
-        if ad["center_km"] is not None:
-            dist += f" · {ad['center_km']:.1f} км до центра"
-        lines.append(f"📍 {e(ad['address'])}{dist}")
+    where = e(ad["address"]) if ad["address"] else "адрес не указан"
+    if ad.get("dist") is not None:
+        approx = "~" if ad.get("dist_note") else ""
+        where += f" · {approx}{ad['dist']:.1f} км до {TARGET_NAME}"
+    if ad.get("dist_note"):
+        where += f" ({e(ad['dist_note'])})"
+    lines.append(f"📍 {where}")
     lines.append(f"🛁 Санузел: {e(str(verdict.get('bathroom') or 'неизвестно'))}")
     if verdict.get("summary"):
         lines.append(f"📝 {e(str(verdict['summary'])[:600])}")
+    lines.append(f"🌐 {ad['source']}")
     text = "\n".join(lines)
     if len(text) > 3800:  # лимит Telegram — 4096 символов
         text = text[:3800] + "…"
@@ -349,54 +675,78 @@ def format_ad(ad, verdict):
 
 # ================== ГЛАВНОЕ ==================
 def main():
-    seen = load_seen()
+    seen, geo_cache = load_state()
     first_run = seen is None
     seen = seen or []
     seen_set = set(seen)
+    geo = Geocoder(geo_cache)
+    target = find_target(geo)
+    if target:
+        print(f"Точка ГГУ: {target[0]:.5f}, {target[1]:.5f}")
 
-    try:
-        raw_ads = fetch_kufar()
-    except Exception as e:  # noqa: BLE001
-        print(f"Kufar ошибка: {e}")
+    ads, failed = [], []
+    for name, fetch in FETCHERS.items():
+        if name not in SOURCES:
+            continue
+        try:
+            got = [a for a in fetch(target) if a and a["id"]]
+            print(f"{name}: получено объявлений: {len(got)}")
+            if DEBUG and got:
+                sample = {k: got[0][k] for k in ("id", "price_byn", "price_usd", "rooms",
+                                                 "address", "coords", "company", "link")}
+                print(f"   DEBUG пример: {sample}")
+            ads += got
+        except Exception as e:  # noqa: BLE001  один сломанный сайт не мешает остальным
+            failed.append(name)
+            print(f"{name}: ошибка: {e}")
+    if not ads and failed:
         sys.exit(1)
 
-    ads = [a for a in (parse_ad(x) for x in raw_ads) if a["id"]]
-    print(f"Получено объявлений: {len(ads)}")
-    if DEBUG:
-        for a in ads[:3]:
-            print(f"DEBUG {a['id']}: цена={a['price_byn']} р. (сырое {a['raw_byn']}), "
-                  f"{a['price']}$ (сырое {a['raw_price']}), до центра={a['center_km']} км, "
-                  f"комнат={a['rooms']}, адрес={a['address']!r}, "
-                  f"координаты={a['coords']}, компания={a['company']}")
-            print(f"   характеристики: {a['details'][:300]}")
-    new_ads = [a for a in ads if a["id"] not in seen_set]
+    unique = {}
+    for a in ads:
+        unique.setdefault(a["id"], a)
+    ads = list(unique.values())
 
     if first_run:
-        save_seen([a["id"] for a in ads])
-        tg_send(f"✅ Мониторинг запущен. Сейчас на Kufar {len(ads)} подходящих "
-                "объявлений, буду присылать только новые.")
+        save_state([a["id"] for a in ads], geo.cache)
+        tg_send(f"✅ Мониторинг запущен. Сейчас найдено {len(ads)} объявлений, "
+                "буду присылать только новые.")
         return
 
+    new_ads = [a for a in ads if a["id"] not in seen_set]
+    done = []          # ID, которые больше не нужно проверять
     candidates = []
+    postponed = 0
     for a in new_ads:
         reason = hard_filter(a)
+        if not reason:
+            reason = place(a, target, geo)
+        if reason == "later":
+            postponed += 1      # не успели найти адрес — проверим в следующий раз
+            continue
         if reason:
             print(f"Отсеяно {a['id']}: {reason}")
+            done.append(a["id"])
         else:
             candidates.append(a)
 
-    verdicts = ask_gemini(candidates)
+    # ближние — первыми
+    candidates.sort(key=lambda a: a["dist"] if a.get("dist") is not None else 99)
+    to_check = candidates[:MAX_SEND]
+    verdicts = ask_gemini(to_check)
     sent = 0
-    for a in candidates:
+    for a in to_check:
         v = verdicts[a["id"]]
         if v.get("ok", True):
             tg_send(format_ad(a, v))
             sent += 1
         else:
             print(f"ИИ отклонил {a['id']}: {v.get('reason')}")
+        done.append(a["id"])
 
-    save_seen(seen + [a["id"] for a in new_ads])
-    print(f"Новых: {len(new_ads)}, прошли фильтр: {len(candidates)}, отправлено: {sent}")
+    save_state(seen + done, geo.cache)
+    print(f"Новых: {len(new_ads)}, прошли фильтры: {len(candidates)}, отправлено: {sent}, "
+          f"отложено на следующий запуск: {postponed + max(0, len(candidates) - MAX_SEND)}")
 
 
 if __name__ == "__main__":
