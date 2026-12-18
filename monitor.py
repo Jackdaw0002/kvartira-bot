@@ -384,8 +384,6 @@ def fetch_realt(target):
 
 
 # ================== DOMOVITA ==================
-DOMO_LINK = re.compile(
-    r'href="((?:https?://(?:www\.)?domovita\.by)?/gomel/flats/rent/[^"#?]*?(\d{4,})[^"#?]*)"')
 PRICE_BYN_RE = re.compile(r"(\d[\d \u00a0]{1,6}(?:[.,]\d+)?)\s*(?:р\.|руб|BYN|бел)", re.I)
 PRICE_USD_RE = re.compile(r"(\d[\d \u00a0]{1,5})\s*(?:\$|USD|у\.е)", re.I)
 ROOMS_RE = re.compile(r"(\d)\s*-?\s*(?:комн|к\.?\s*кв)", re.I)
@@ -413,16 +411,49 @@ def parse_domovita_card(link, did, text):
     )
 
 
+HREF_RE = re.compile(r'href="([^"]+)"')
+
+
+def domovita_links(page):
+    """Первая ссылка на каждое объявление: (позиция, ссылка, номер)."""
+    out, seen_ids = [], set()
+    for m in HREF_RE.finditer(page):
+        href = html.unescape(m.group(1))
+        if href.startswith("/"):
+            href = "https://domovita.by" + href
+        if "domovita.by" not in href:
+            continue
+        path = href.split("domovita.by", 1)[1].split("?")[0].split("#")[0]
+        if not any(w in path for w in ("rent", "arend", "snyat")):
+            continue
+        num = re.search(r"(\d{5,})", path)
+        if not num or num.group(1) in seen_ids:
+            continue
+        seen_ids.add(num.group(1))
+        out.append((m.start(), href, num.group(1)))
+    return out
+
+
+def domovita_diagnostics(page):
+    title = re.search(r"<title[^>]*>(.*?)</title>", page, re.S | re.I)
+    print(f"Domovita: не нашёл объявлений. Длина страницы {len(page)}, "
+          f"заголовок: {strip_tags(title.group(1)) if title else '—'}")
+    marks = [w for w in ("__NEXT_DATA__", "__NUXT__", "application/ld+json",
+                         "__INITIAL_STATE__", "captcha", "cloudflare") if w in page]
+    print(f"Domovita: на странице есть: {marks or 'ничего особенного'}")
+    hrefs = []
+    for m in HREF_RE.finditer(page):
+        h = m.group(1)
+        if any(w in h for w in ("flat", "rent", "kvart", "arend")) and h not in hrefs:
+            hrefs.append(h)
+    print(f"Domovita: примеры ссылок: {hrefs[:12]}")
+
+
 def fetch_domovita(target):
     page = http_get(DOMOVITA_URL).text
-    firsts = []  # первая ссылка на каждое объявление и её позиция
-    seen_ids = set()
-    for m in DOMO_LINK.finditer(page):
-        if m.group(2) not in seen_ids:
-            seen_ids.add(m.group(2))
-            firsts.append((m.start(), m.group(1), m.group(2)))
+    firsts = domovita_links(page)
     if not firsts:
-        print(f"Domovita: не нашёл ссылок на объявления (длина страницы {len(page)})")
+        domovita_diagnostics(page)
         return []
     ads = []
     for i, (pos, link, did) in enumerate(firsts):
