@@ -125,7 +125,27 @@
 "realt:4256140",
 "realt:3726483",
 "realt:4172373",
-"realt:4302753"
+"realt:4302753",
+"domovita:4-komnatnaa-kvartira-ul-mazurova-121a",
+"domovita:1-komnatnaa-kvartira-ul-komsomolskaa-15-9",
+"domovita:3-komnatnaa-kvartira-ul-petrusa-brovki-43",
+"domovita:2-komnatnaa-kvartira-ul-barykina-123-3",
+"domovita:2-komnatnaa-kvartira-ul-golovackogo-112",
+"domovita:2-komnatnaa-kvartira-ul-proletarskaa-57",
+"domovita:1-komnatnaa-kvartira-ul-krasnoarmejskaa-5",
+"domovita:1-komnatnaa-kvartira-ul-novopolesskaa-3",
+"domovita:1-komnatnaa-kvartira-pr-t-oktabra-95",
+"domovita:2-komnatnaa-kvartira-ul-sovetskaa-144-4",
+"domovita:1-komnatnaa-kvartira-ul-telmana-3-3",
+"domovita:2-komnatnaa-kvartira-ul-urickogo-140",
+"domovita:2-komnatnaa-kvartira-ul-kozara-18",
+"domovita:3-komnatnaa-kvartira-ul-klermon-ferran-1",
+"domovita:1-komnatnaa-kvartira-ul-golovackogo-89a",
+"domovita:3-komnatnaa-kvartira-ul-golovackogo-120",
+"domovita:1-komnatnaa-kvartira-ul-golovackogo-89a-2",
+"domovita:1-komnatnaa-kvartira-ul-sviridova-51",
+"domovita:1-komnatnaa-kvartira-ul-zemcuznaa-12-3",
+"domovita:3-komnatnaa-kvartira-ul-mazurova-70"
 ],
 "geo": {
 "улица Кирова 94, Гомель": [
@@ -136,6 +156,11 @@ true
 "Черниговская улица 34, Гомель": [
 52.3747628,
 31.0344601,
+true
+],
+"улица Жемчужная 12, Гомель": [
+52.3585392,
+31.0229505,
 true
 ]
 }
