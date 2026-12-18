@@ -384,8 +384,10 @@ def fetch_realt(target):
 
 
 # ================== DOMOVITA ==================
-PRICE_BYN_RE = re.compile(r"(\d[\d \u00a0]{1,6}(?:[.,]\d+)?)\s*(?:р\.|руб|BYN|бел)", re.I)
-PRICE_USD_RE = re.compile(r"(\d[\d \u00a0]{1,5})\s*(?:\$|USD|у\.е)", re.I)
+# «1 100 р.» или «480 р.»; не склеивает номер дома с ценой («140 480 р.» -> 480)
+NUM = r"(?<![\d])(\d{1,2}[ \u00a0]\d{3}|\d{2,5})(?:[.,]\d+)?"
+PRICE_BYN_RE = re.compile(NUM + r"\s*(?:р\.|руб|BYN|бел)", re.I)
+PRICE_USD_RE = re.compile(NUM + r"\s*(?:\$|USD|у\.е)", re.I)
 ROOMS_RE = re.compile(r"(\d)\s*-?\s*(?:комн|к\.?\s*кв)", re.I)
 ADDR_RE = re.compile(
     r"((?:ул\.?|улица|пр-т|пр\.|проспект|пер\.|переулок|б-р|бульвар|пр-д|проезд)\s*"
@@ -414,23 +416,60 @@ def parse_domovita_card(link, did, text):
 HREF_RE = re.compile(r'href="([^"]+)"')
 
 
+# Ссылка на объявление: /gomel/flats/rent/2-komnatnaa-kvartira-ul-urickogo-140
+DOMO_AD_PATH = re.compile(r"/gomel/flats/rent/([a-z0-9\-]*(?:kvartir|komnat|studi)[a-z0-9\-]*)/?$")
+
+
+def domovita_slug(href):
+    if href.startswith("/"):
+        href = "https://domovita.by" + href
+    if "domovita.by" not in href or "m.domovita.by" in href:
+        return None, href
+    path = href.split("domovita.by", 1)[1].split("?")[0].split("#")[0]
+    m = DOMO_AD_PATH.search(path)
+    return (m.group(1) if m else None), href.split("?")[0].split("#")[0]
+
+
 def domovita_links(page):
-    """Первая ссылка на каждое объявление: (позиция, ссылка, номер)."""
+    """Первая ссылка на каждое объявление: (позиция, ссылка, slug)."""
     out, seen_ids = [], set()
     for m in HREF_RE.finditer(page):
-        href = html.unescape(m.group(1))
-        if href.startswith("/"):
-            href = "https://domovita.by" + href
-        if "domovita.by" not in href:
+        slug, href = domovita_slug(html.unescape(m.group(1)))
+        if not slug or slug in seen_ids:
             continue
-        path = href.split("domovita.by", 1)[1].split("?")[0].split("#")[0]
-        if not any(w in path for w in ("rent", "arend", "snyat")):
+        seen_ids.add(slug)
+        out.append((m.start(), href, slug))
+    return out
+
+
+def domovita_ld(page):
+    """Данные объявлений из блоков application/ld+json: {slug: {price, address, name}}."""
+    out = {}
+    for block in re.findall(r'<script[^>]*application/ld\+json[^>]*>(.*?)</script>',
+                            page, re.S | re.I):
+        try:
+            data = json.loads(block)
+        except ValueError:
             continue
-        num = re.search(r"(\d{5,})", path)
-        if not num or num.group(1) in seen_ids:
-            continue
-        seen_ids.add(num.group(1))
-        out.append((m.start(), href, num.group(1)))
+        for d in walk(data):
+            url = d.get("url") or d.get("@id")
+            if not isinstance(url, str):
+                continue
+            slug, _ = domovita_slug(url)
+            if not slug:
+                continue
+            offers = d.get("offers") if isinstance(d.get("offers"), dict) else {}
+            addr = d.get("address")
+            if isinstance(addr, dict):
+                addr = ", ".join(str(addr.get(k)) for k in ("streetAddress", "addressLocality")
+                                 if addr.get(k))
+            info = out.setdefault(slug, {})
+            info.setdefault("url", url)
+            for key, val in (("price", offers.get("price") or d.get("price")),
+                             ("currency", offers.get("priceCurrency")),
+                             ("address", addr), ("name", d.get("name"))):
+                if val and not info.get(key):
+                    info[key] = val
     return out
 
 
@@ -452,14 +491,46 @@ def domovita_diagnostics(page):
 def fetch_domovita(target):
     page = http_get(DOMOVITA_URL).text
     firsts = domovita_links(page)
-    if not firsts:
+    ld = domovita_ld(page)
+    if not firsts and not ld:
         domovita_diagnostics(page)
         return []
-    ads = []
-    for i, (pos, link, did) in enumerate(firsts):
+    ads, used = [], set()
+    for i, (pos, link, slug) in enumerate(firsts):
         end = firsts[i + 1][0] if i + 1 < len(firsts) else pos + 6000
-        ads.append(parse_domovita_card(link, did, strip_tags(page[pos:end])))
+        ad = parse_domovita_card(link, slug, strip_tags(page[pos:end]))
+        fill_from_ld(ad, ld.get(slug), slug)
+        ads.append(ad)
+        used.add(slug)
+    for slug, info in ld.items():  # объявления, которые есть только в ld+json
+        if slug not in used:
+            ad = parse_domovita_card(info.get("url", ""), slug, str(info.get("name") or ""))
+            fill_from_ld(ad, info, slug)
+            ads.append(ad)
     return ads
+
+
+def fill_from_ld(ad, info, slug):
+    """Дополняет объявление данными из ld+json и из самой ссылки."""
+    info = info or {}
+    if ad["price_byn"] is None and info.get("price"):
+        price = to_float(info["price"])
+        cur = str(info.get("currency") or "BYN").upper()
+        if price and cur in ("BYN", "BYR"):
+            ad["price_byn"] = round(price)
+        elif price and cur == "USD":
+            ad["price_usd"] = round(price)
+            ad["price_byn"], ad["byn_estimated"] = round(price * USD_TO_BYN), True
+    if not ad["address"] and info.get("address"):
+        ad["address"] = str(info["address"])
+    if info.get("name") and ad["title"] == "Квартира":
+        ad["title"] = strip_tags(str(info["name"]))[:150]
+    if ad["rooms"] is None:  # «2-komnatnaa-kvartira-...» -> 2 комнаты
+        m = re.match(r"(\d)-komn", slug)
+        if m:
+            ad["rooms"] = int(m.group(1))
+            if ad["title"] == "Квартира":
+                ad["title"] = f"{m.group(1)}-комн. квартира"
 
 
 FETCHERS = {"kufar": fetch_kufar, "onliner": fetch_onliner,
