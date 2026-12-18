@@ -15,7 +15,7 @@ concurrency:
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
         with:
@@ -34,14 +34,19 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
+          SOURCES: ${{ vars.SOURCES }}
           KUFAR_URL: ${{ vars.KUFAR_URL }}
+          REALT_URL: ${{ vars.REALT_URL }}
+          DOMOVITA_URL: ${{ vars.DOMOVITA_URL }}
           MAX_PRICE_BYN: ${{ vars.MAX_PRICE_BYN }}
           MIN_PRICE_BYN: ${{ vars.MIN_PRICE_BYN }}
           USD_TO_BYN: ${{ vars.USD_TO_BYN }}
-          MAX_CENTER_KM: ${{ vars.MAX_CENTER_KM }}
+          TARGET_ADDRESS: ${{ vars.TARGET_ADDRESS }}
           TARGET_LAT: ${{ vars.TARGET_LAT }}
           TARGET_LON: ${{ vars.TARGET_LON }}
-          MAX_DISTANCE_KM: ${{ vars.MAX_DISTANCE_KM }}
+          NEAR_KM: ${{ vars.NEAR_KM }}
+          MAX_DIST_KM: ${{ vars.MAX_DIST_KM }}
+          MAX_CENTER_KM: ${{ vars.MAX_CENTER_KM }}
           DEBUG: ${{ vars.DEBUG }}
 
       - name: Сохранить просмотренные объявления
